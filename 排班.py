@@ -17,7 +17,7 @@ from PyQt6.QtCore import Qt, QDate
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QPushButton, QTableWidget, QTableWidgetItem,
                              QLabel, QLineEdit, QCheckBox, QMessageBox,
-                             QHeaderView, QGroupBox, QDateEdit, QComboBox)
+                             QHeaderView, QGroupBox, QDateEdit, QComboBox,QDialogButtonBox,QGridLayout,QTextEdit)
 import re
 
 
@@ -90,6 +90,8 @@ class PortShiftSystem(QMainWindow):
         self.last_export_path = ""
         self.history = {}
         self.temp_schedule = None
+        self.closed_post_slots = {}
+        self.note_content_html = ""
 
         self.init_ui()
         self.load_data()
@@ -124,6 +126,9 @@ class PortShiftSystem(QMainWindow):
         top_bar.addSpacing(20);
         top_bar.addWidget(QLabel("手动指定首班进港大厅(校准用):"));
         top_bar.addWidget(self.anchor_box)
+        self.btn_closed_slots = QPushButton("设置关闭时段")
+        self.btn_closed_slots.clicked.connect(self.open_closed_slots_dialog)
+        top_bar.addWidget(self.btn_closed_slots)
         top_bar.addStretch()
 
         main_layout.addLayout(top_bar)
@@ -178,7 +183,34 @@ class PortShiftSystem(QMainWindow):
         self.res_table = QTableWidget(8, len(DISPLAY_ORDER) + 1)
         self.res_table.setHorizontalHeaderLabels(["时间"] + DISPLAY_ORDER)
         self.res_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.res_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.res_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.res_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.res_table.setMinimumHeight(250)
         main_layout.addWidget(self.res_table)
+
+        # 备注表格
+        notes_group = QGroupBox("备注说明")
+        notes_layout = QVBoxLayout()
+        notes_toolbar = QHBoxLayout()
+        btn_note_text_color = QPushButton("文字颜色")
+        btn_note_text_color.clicked.connect(self.set_note_text_color)
+        btn_note_bg_color = QPushButton("背景颜色")
+        btn_note_bg_color.clicked.connect(self.set_note_bg_color)
+        btn_note_bold = QPushButton("加粗")
+        btn_note_bold.clicked.connect(self.toggle_note_bold)
+        notes_toolbar.addWidget(btn_note_text_color)
+        notes_toolbar.addWidget(btn_note_bg_color)
+        notes_toolbar.addWidget(btn_note_bold)
+        notes_toolbar.addStretch()
+        notes_layout.addLayout(notes_toolbar)
+
+        self.note_editor = QTextEdit()
+        self.note_editor.setPlaceholderText("请输入备注说明...")
+        self.note_editor.textChanged.connect(self.on_note_changed)
+        notes_layout.addWidget(self.note_editor)
+        notes_group.setLayout(notes_layout)
+        main_layout.addWidget(notes_group)
 
         # 底部按钮
         btn_lyt = QHBoxLayout()
@@ -231,9 +263,24 @@ class PortShiftSystem(QMainWindow):
                     self.leave_last_id = d.get("leave_last_id", "")
                     self.history = d.get("history", {})
                     self.last_export_path = d.get("last_export_path", "")
+                    self.closed_post_slots = d.get("closed_post_slots", {})
+                    self.note_content_html = d.get("note_content_html", "")
+                    # 兼容旧版本备注存储（notes_data）
+                    if not self.note_content_html and d.get("notes_data"):
+                        texts = []
+                        for v in d.get("notes_data", {}).values():
+                            t = (v or {}).get("text", "").strip()
+                            if t:
+                                texts.append(t)
+                        self.note_content_html = "<br>".join(texts)
+                    # 兼容旧版本：纯时间段关闭 -> 应用到全部岗位
+                    legacy_closed_slots = d.get("closed_slots", [])
+                    if legacy_closed_slots and not self.closed_post_slots:
+                        self.closed_post_slots = {post: legacy_closed_slots[:] for post in DISPLAY_ORDER}
             except:
                 pass
         self.refresh_ui()
+        self.load_note_editor()
 
     def export_excel(self):
         if not self.temp_schedule:
@@ -274,7 +321,11 @@ class PortShiftSystem(QMainWindow):
         # ✅ 写内容
         for row_idx, row_data in enumerate(self.temp_schedule, start=2):
             for col_idx, key in enumerate(headers, start=1):
-                value = row_data.get(key, "")
+                source_row_idx = row_idx - 2
+                if key != "时间" and self.is_post_slot_closed(key, source_row_idx):
+                    value = "关闭"
+                else:
+                    value = row_data.get(key, "")
                 cell = ws.cell(row=row_idx, column=col_idx, value=value)
 
                 cell.alignment = Alignment(horizontal="center", vertical="center")
@@ -328,6 +379,48 @@ class PortShiftSystem(QMainWindow):
         self.save_data()
 
         QMessageBox.information(self, "成功", f"已导出：{path}")
+
+    def open_closed_slots_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("设置关闭岗位与时段")
+        layout = QVBoxLayout(dialog)
+        grid = QGridLayout()
+        grid.addWidget(QLabel("岗位\\时段"), 0, 0)
+        for col, slot in enumerate(SHIFT_TIMES, start=1):
+            grid.addWidget(QLabel(slot), 0, col)
+
+        cbs = {}
+        for row, post in enumerate(DISPLAY_ORDER, start=1):
+            grid.addWidget(QLabel(post), row, 0)
+            for col, _slot in enumerate(SHIFT_TIMES, start=1):
+                cb = QCheckBox()
+                cb.setChecked((col - 1) in self.closed_post_slots.get(post, []))
+                grid.addWidget(cb, row, col, alignment=Qt.AlignmentFlag.AlignCenter)
+                cbs[(post, col - 1)] = cb
+
+        layout.addLayout(grid)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            new_config = {}
+            for post in DISPLAY_ORDER:
+                slots = [idx for (p, idx), cb in cbs.items() if p == post and cb.isChecked()]
+                if slots:
+                    new_config[post] = slots
+            self.closed_post_slots = new_config
+            self.save_data()
+            if self.temp_schedule:
+                self.draw_table(self.temp_schedule)
+            else:
+                self.check_history()
+
+    def is_slot_closed(self, row_idx):
+        return row_idx in self.closed_slots
+
     def choose_color(self):
         color = QColorDialog.getColor()
         if color.isValid():
@@ -385,7 +478,9 @@ class PortShiftSystem(QMainWindow):
             "full_last_id": self.full_last_id,
             "leave_last_id": self.leave_last_id,
             "history": self.history,
-            "last_export_path": self.last_export_path  # ✅ 新增
+            "last_export_path": self.last_export_path,  # ✅ 新增
+            "closed_post_slots": self.closed_post_slots,
+            "note_content_html": self.note_content_html
         }
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
@@ -531,6 +626,10 @@ class PortShiftSystem(QMainWindow):
 
                 schedule.append(row)
 
+            if mode_pair and len(schedule) >= 2:
+                base_posts = ["进口一", "进港大厅"]
+                for post in base_posts:
+                    schedule[-1][post] = schedule[0].get(post, schedule[-1].get(post, ""))
             self.temp_schedule = schedule
             self.draw_table(schedule)
 
@@ -673,6 +772,8 @@ class PortShiftSystem(QMainWindow):
 
     from PyQt6.QtGui import QColor, QFont
 
+    def is_post_slot_closed(self, post, row_idx):
+        return row_idx in self.closed_post_slots.get(post, [])
     def draw_table(self, data):
         self.res_table.clearContents()
 
@@ -684,10 +785,22 @@ class PortShiftSystem(QMainWindow):
         for i, row in enumerate(data):
             # 时间列
             self.res_table.setItem(i, 0, QTableWidgetItem(row["时间"]))
-
             for j, post in enumerate(DISPLAY_ORDER):
-                text = row.get(post, "")
+                if self.is_post_slot_closed(post, i):
+                    text = "关闭"
+                else:
+                    text = row.get(post, "")
                 item = QTableWidgetItem(text)
+
+                if text == "关闭":
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    item.setForeground(QColor("#ffffff"))
+                    item.setBackground(QColor("#7f8c8d"))
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    self.res_table.setItem(i, j + 1, item)
+                    continue
 
                 # ✅ 人员颜色标签化（方案一）
                 if "(" in text and ")" in text:
@@ -715,6 +828,83 @@ class PortShiftSystem(QMainWindow):
                     item.setFont(font)
 
                 self.res_table.setItem(i, j + 1, item)
+
+    def open_closed_slots_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("设置关闭岗位与时段")
+        layout = QVBoxLayout(dialog)
+        grid = QGridLayout()
+        grid.addWidget(QLabel("岗位\\时段"), 0, 0)
+        for col, slot in enumerate(SHIFT_TIMES, start=1):
+            grid.addWidget(QLabel(slot), 0, col)
+
+        cbs = {}
+        for row, post in enumerate(DISPLAY_ORDER, start=1):
+            grid.addWidget(QLabel(post), row, 0)
+            for col, _slot in enumerate(SHIFT_TIMES, start=1):
+                cb = QCheckBox()
+                cb.setChecked((col - 1) in self.closed_post_slots.get(post, []))
+                grid.addWidget(cb, row, col, alignment=Qt.AlignmentFlag.AlignCenter)
+                cbs[(post, col - 1)] = cb
+
+        layout.addLayout(grid)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            new_config = {}
+            for post in DISPLAY_ORDER:
+                slots = [idx for (p, idx), cb in cbs.items() if p == post and cb.isChecked()]
+                if slots:
+                    new_config[post] = slots
+            self.closed_post_slots = new_config
+            self.save_data()
+            if self.temp_schedule:
+                self.draw_table(self.temp_schedule)
+            else:
+                self.check_history()
+
+    def load_note_editor(self):
+        self.note_editor.blockSignals(True)
+        self.note_editor.setHtml(self.note_content_html or "")
+        print(self.note_content_html)
+        self.note_editor.blockSignals(False)
+        self.adjust_note_height()
+
+    def on_note_changed(self):
+        self.note_content_html = self.note_editor.toHtml()
+        self.adjust_note_height()
+        self.save_data()
+
+
+
+    def set_note_text_color(self):
+        color = QColorDialog.getColor()
+        if not color.isValid():
+            return
+        self.note_editor.setTextColor(color)
+        self.on_note_changed()
+
+    def set_note_bg_color(self):
+        color = QColorDialog.getColor()
+        if not color.isValid():
+            return
+        self.note_editor.setTextBackgroundColor(color)
+        self.on_note_changed()
+
+    def toggle_note_bold(self):
+        fw = self.note_editor.fontWeight()
+        self.note_editor.setFontWeight(QFont.Weight.Normal if fw >= int(QFont.Weight.Bold) else QFont.Weight.Bold)
+        self.on_note_changed()
+
+    def adjust_note_height(self):
+        doc_h = int(self.note_editor.document().size().height())
+        # 初始高度尽量小，优先保证排班表完整显示；内容增多后再适度变高
+        self.note_editor.setMinimumHeight(max(20, min(10, doc_h + 8)))
+
 
 # if __name__ == "__main__":
 #     app = QApplication(sys.argv)
